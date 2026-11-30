@@ -3,6 +3,9 @@ import {
     db,
     collection,
     addDoc,
+    doc,
+    setDoc,
+    getDoc,
     query,
     orderBy,
     onSnapshot,
@@ -33,85 +36,244 @@ if ("serviceWorker" in navigator) {
     });
 }
 
-// Referencias del DOM
-const modal = document.getElementById("modal-post");
+// REFERENCIAS DEL DOM Y ESTADO GLOBAL
+const feedContainer = document.getElementById("feed");
+
+// Modal Nueva Publicación
+const modalPost = document.getElementById("modal-post");
 const btnAbrirModal = document.getElementById("btn-abrir-modal");
 const btnCerrarModal = document.getElementById("btn-cerrar-modal");
 const btnCancelarModal = document.getElementById("btn-cancelar-modal");
-const btnSyncHeader = document.getElementById("btn-sync");
-const formulario = document.getElementById("form-post");
-const feedContainer = document.getElementById("feed");
+const formularioPost = document.getElementById("form-post");
+
+// Módulo 1: Recargar
+const btnRecargar = document.getElementById("btn-recargar");
+const iconRecargar = document.getElementById("icon-recargar");
+
+// Módulo 2: Búsqueda reactiva
+const navInicio = document.getElementById("nav-inicio");
+const navBuscar = document.getElementById("nav-buscar");
+const barraBusqueda = document.getElementById("barra-busqueda");
+const inputBusqueda = document.getElementById("input-busqueda");
+const btnLimpiarBusqueda = document.getElementById("btn-limpiar-busqueda");
+
+// Módulo 3: Perfil
+const navPerfil = document.getElementById("nav-perfil");
+const modalPerfil = document.getElementById("modal-perfil");
+const btnCerrarPerfil = document.getElementById("btn-cerrar-perfil");
+const btnCancelarPerfil = document.getElementById("btn-cancelar-perfil");
+const formularioPerfil = document.getElementById("form-perfil");
+const badgeUsuarioHeader = document.getElementById("badge-usuario-header");
 
 let postsRemotos = [];
+let terminoBusqueda = "";
+let unsubscribePosts = null;
 
-function abrirModal() {
-    modal?.classList.remove("hidden");
-    modal?.classList.add("flex");
+// MÓDULO 1: RECARGAR (Animación del ícono + refresco del feed y sync)
+async function ejecutarRecarga() {
+    if (iconRecargar) {
+        iconRecargar.classList.add("fa-spin");
+    }
+
+    try {
+        // Disparar sincronización pendiente si hay red
+        if (navigator.onLine && "serviceWorker" in navigator) {
+            const reg = await navigator.serviceWorker.ready;
+            if ("sync" in reg) {
+                await reg.sync.register("sync-nuevos-posts").catch(() => {});
+            }
+            reg.active?.postMessage({ type: "FORZAR_SYNC" });
+        }
+
+        // Reiniciar suscripción a Firestore y volver a pintar el feed
+        iniciarListenerPosts();
+        await renderizarFeedCompleto();
+    } finally {
+        setTimeout(() => {
+            iconRecargar?.classList.remove("fa-spin");
+        }, 700);
+    }
+}
+
+btnRecargar?.addEventListener("click", ejecutarRecarga);
+
+// MÓDULO 2: BÚSQUEDA REACTIVA (Filtrado en vivo al escribir)
+navBuscar?.addEventListener("click", () => {
+    barraBusqueda?.classList.toggle("hidden");
+    if (!barraBusqueda?.classList.contains("hidden")) {
+        inputBusqueda?.focus();
+    } else {
+        terminoBusqueda = "";
+        if (inputBusqueda) inputBusqueda.value = "";
+        renderizarFeedCompleto();
+    }
+});
+
+navInicio?.addEventListener("click", () => {
+    barraBusqueda?.classList.add("hidden");
+    terminoBusqueda = "";
+    if (inputBusqueda) inputBusqueda.value = "";
+    renderizarFeedCompleto();
+});
+
+inputBusqueda?.addEventListener("input", (e) => {
+    terminoBusqueda = e.target.value.trim().toLowerCase();
+    renderizarFeedCompleto();
+});
+
+btnLimpiarBusqueda?.addEventListener("click", () => {
+    terminoBusqueda = "";
+    if (inputBusqueda) {
+        inputBusqueda.value = "";
+        inputBusqueda.focus();
+    }
+    renderizarFeedCompleto();
+});
+
+// MÓDULO 3: PERFIL (IndexedDB 'perfil/usuario_activo' + Firestore 'perfiles')
+async function cargarPerfilAlIniciar() {
+    let perfil = null;
+
+    if (typeof obtenerPerfilLocal === "function") {
+        perfil = await obtenerPerfilLocal();
+    }
+
+    // Si no está en IndexedDB pero hay red, intentamos traerlo de Firestore
+    if (!perfil && navigator.onLine) {
+        try {
+            const snap = await getDoc(doc(db, "perfiles", "usuario_activo"));
+            if (snap.exists() && typeof guardarPerfilLocal === "function") {
+                perfil = await guardarPerfilLocal(snap.data());
+            }
+        } catch (err) {
+            console.warn("[Perfil] No se pudo consultar perfil remoto:", err.message);
+        }
+    }
+
+    if (perfil) {
+        aplicarPerfilEnInterfaz(perfil);
+    }
+}
+
+function aplicarPerfilEnInterfaz(perfil) {
+    const nombreInput = document.getElementById("perfil-nombre");
+    const rolInput = document.getElementById("perfil-rol");
+    const bioInput = document.getElementById("perfil-bio");
+    const autorPostInput = document.getElementById("input-autor");
+
+    if (nombreInput && perfil.nombre) nombreInput.value = perfil.nombre;
+    if (rolInput && perfil.rol) rolInput.value = perfil.rol;
+    if (bioInput && perfil.bio) bioInput.value = perfil.bio;
+    if (autorPostInput && perfil.nombre) autorPostInput.value = perfil.nombre;
+    if (badgeUsuarioHeader && perfil.nombre) {
+        badgeUsuarioHeader.textContent = perfil.nombre;
+    }
+}
+
+function abrirModalPerfil() {
+    modalPerfil?.classList.remove("hidden");
+    modalPerfil?.classList.add("flex");
+}
+
+function cerrarModalPerfil() {
+    modalPerfil?.classList.add("hidden");
+    modalPerfil?.classList.remove("flex");
+}
+
+navPerfil?.addEventListener("click", abrirModalPerfil);
+btnCerrarPerfil?.addEventListener("click", cerrarModalPerfil);
+btnCancelarPerfil?.addEventListener("click", cerrarModalPerfil);
+
+modalPerfil?.addEventListener("click", (e) => {
+    if (e.target === modalPerfil) cerrarModalPerfil();
+});
+
+formularioPerfil?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+
+    const nombre = document.getElementById("perfil-nombre")?.value.trim() || "";
+    const rol = document.getElementById("perfil-rol")?.value.trim() || "";
+    const bio = document.getElementById("perfil-bio")?.value.trim() || "";
+    const btnGuardar = document.getElementById("btn-guardar-perfil");
+
+    if (!nombre) return;
+
+    if (btnGuardar) btnGuardar.disabled = true;
+
+    try {
+        const datosPerfil = { nombre, rol, bio };
+
+        // 1. Guardar en IndexedDB (almacén 'perfil', keyPath id: 'usuario_activo')
+        if (typeof guardarPerfilLocal === "function") {
+            await guardarPerfilLocal(datosPerfil);
+        }
+
+        // 2. Sincronizar documento en Cloud Firestore: colección 'perfiles' -> 'usuario_activo'
+        await setDoc(
+            doc(db, "perfiles", "usuario_activo"),
+            {
+                ...datosPerfil,
+                actualizadoEn: serverTimestamp()
+            },
+            { merge: true }
+        );
+
+        aplicarPerfilEnInterfaz(datosPerfil);
+        cerrarModalPerfil();
+    } catch (error) {
+        console.error("[Perfil] Error al guardar perfil:", error);
+        alert("El perfil se guardó localmente, pero hubo un problema al sincronizar con Firestore.");
+    } finally {
+        if (btnGuardar) btnGuardar.disabled = false;
+    }
+});
+
+// PUBLICACIONES (Modal + Firestore onSnapshot + Cola Offline)
+function abrirModalPost() {
+    modalPost?.classList.remove("hidden");
+    modalPost?.classList.add("flex");
     document.getElementById("input-contenido")?.focus();
 }
 
-function cerrarModal() {
-    modal?.classList.add("hidden");
-    modal?.classList.remove("flex");
-    formulario?.reset();
+function cerrarModalPost() {
+    modalPost?.classList.add("hidden");
+    modalPost?.classList.remove("flex");
+    const textarea = document.getElementById("input-contenido");
+    if (textarea) textarea.value = "";
 }
 
-btnAbrirModal?.addEventListener("click", abrirModal);
-btnCerrarModal?.addEventListener("click", cerrarModal);
-btnCancelarModal?.addEventListener("click", cerrarModal);
+btnAbrirModal?.addEventListener("click", abrirModalPost);
+btnCerrarModal?.addEventListener("click", cerrarModalPost);
+btnCancelarModal?.addEventListener("click", cerrarModalPost);
 
-modal?.addEventListener("click", (e) => {
-    if (e.target === modal) cerrarModal();
+modalPost?.addEventListener("click", (e) => {
+    if (e.target === modalPost) cerrarModalPost();
 });
 
-// Botón manual de sincronización en el Header
-btnSyncHeader?.addEventListener("click", async () => {
-    if (!navigator.onLine) {
-        alert("Sigues sin conexión. Desactiva el modo Offline para sincronizar.");
-        return;
-    }
-
-    if ("serviceWorker" in navigator) {
-        const reg = await navigator.serviceWorker.ready;
-        if ("sync" in reg) {
-            await reg.sync.register("sync-nuevos-posts");
-        }
-        reg.active?.postMessage({ type: "FORZAR_SYNC" });
-    }
-});
-
-// Sincronizar automáticamente cuando vuelva el evento online del navegador
-window.addEventListener("online", async () => {
-    console.log("[App] Conexión recuperada. Disparando sincronización...");
-    if ("serviceWorker" in navigator) {
-        const reg = await navigator.serviceWorker.ready;
-        if ("sync" in reg) {
-            await reg.sync.register("sync-nuevos-posts");
-        }
-        reg.active?.postMessage({ type: "FORZAR_SYNC" });
-    }
-});
-
-// Colección 'posts' en Cloud Firestore
 const postsRef = collection(db, "posts");
-const consultaPosts = query(postsRef, orderBy("creadoEn", "desc"));
 
-// Listener en tiempo real onSnapshot
-onSnapshot(
-    consultaPosts,
-    (snapshot) => {
-        postsRemotos = snapshot.docs.map((doc) => ({
-            id: doc.id,
-            ...doc.data(),
-            pendiente: false
-        }));
-        renderizarFeedCompleto();
-    },
-    (error) => {
-        console.warn("[App] Sin conexión a Firestore o error en snapshot:", error.message);
-        renderizarFeedCompleto();
+function iniciarListenerPosts() {
+    if (typeof unsubscribePosts === "function") {
+        unsubscribePosts();
     }
-);
+
+    const consultaPosts = query(postsRef, orderBy("creadoEn", "desc"));
+    unsubscribePosts = onSnapshot(
+        consultaPosts,
+        (snapshot) => {
+            postsRemotos = snapshot.docs.map((documento) => ({
+                id: documento.id,
+                ...documento.data(),
+                pendiente: false
+            }));
+            renderizarFeedCompleto();
+        },
+        (error) => {
+            console.warn("[App] Sin conexión a Firestore o error en snapshot:", error.message);
+            renderizarFeedCompleto();
+        }
+    );
+}
 
 // Renderiza juntos los posts pendientes de IndexedDB (sync-posts) + los de Firestore
 async function renderizarFeedCompleto() {
@@ -130,15 +292,27 @@ async function renderizarFeedCompleto() {
     }
 
     const todos = [...pendientes, ...postsRemotos];
+
+    // Aplicar filtro reactivo en vivo
+    const filtrados = terminoBusqueda
+        ? todos.filter((post) => {
+              const autor = (post.autor || "").toLowerCase();
+              const contenido = (post.contenido || "").toLowerCase();
+              return autor.includes(terminoBusqueda) || contenido.includes(terminoBusqueda);
+          })
+        : todos;
+
     feedContainer.innerHTML = "";
 
-    if (todos.length === 0) {
-        feedContainer.innerHTML =
-            '<p class="text-center text-gray-500 py-6">Aún no hay publicaciones.</p>';
+    if (filtrados.length === 0) {
+        const mensaje = terminoBusqueda
+            ? `No se encontraron publicaciones para "${escaparHTML(terminoBusqueda)}".`
+            : "Aún no hay publicaciones.";
+        feedContainer.innerHTML = `<p class="text-center text-gray-500 py-6">${mensaje}</p>`;
         return;
     }
 
-    todos.forEach((post) => {
+    filtrados.forEach((post) => {
         const autor = post.autor || "Anónimo";
         const contenido = post.contenido || "";
         const inicial = autor.charAt(0).toUpperCase();
@@ -182,8 +356,7 @@ async function renderizarFeedCompleto() {
     });
 }
 
-// Envío del formulario (Online directo a Firestore / Offline a sync-posts + Background Sync)
-formulario?.addEventListener("submit", async (e) => {
+formularioPost?.addEventListener("submit", async (e) => {
     e.preventDefault();
 
     const autorInput = document.getElementById("input-autor");
@@ -200,7 +373,7 @@ formulario?.addEventListener("submit", async (e) => {
     try {
         if (!navigator.onLine) {
             await encolarPostOffline(autor, contenido);
-            cerrarModal();
+            cerrarModalPost();
             return;
         }
 
@@ -210,11 +383,11 @@ formulario?.addEventListener("submit", async (e) => {
             creadoEn: serverTimestamp()
         });
 
-        cerrarModal();
+        cerrarModalPost();
     } catch (error) {
         console.warn("[App] Falló envío directo, guardando en cola offline:", error);
         await encolarPostOffline(autor, contenido);
-        cerrarModal();
+        cerrarModalPost();
     } finally {
         if (btnPublicar) btnPublicar.disabled = false;
     }
@@ -249,8 +422,24 @@ async function encolarPostOffline(autor, contenido) {
     }
 }
 
+window.addEventListener("online", async () => {
+    if ("serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        if ("sync" in reg) {
+            await reg.sync.register("sync-nuevos-posts").catch(() => {});
+        }
+        reg.active?.postMessage({ type: "FORZAR_SYNC" });
+    }
+});
+
 function escaparHTML(texto) {
     const div = document.createElement("div");
     div.textContent = texto;
     return div.innerHTML;
 }
+
+// Inicialización al cargar la app
+document.addEventListener("DOMContentLoaded", async () => {
+    await cargarPerfilAlIniciar();
+    iniciarListenerPosts();
+});

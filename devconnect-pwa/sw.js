@@ -1,5 +1,5 @@
 // sw.js
-const CACHE_NAME = 'devconnect-shell-v3';
+const CACHE_NAME = 'devconnect-shell-v4';
 const FIREBASE_PROJECT_ID = 'devconnect-pwa-27599';
 const FIRESTORE_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/posts`;
 
